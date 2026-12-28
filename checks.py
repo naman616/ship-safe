@@ -39,6 +39,8 @@ def address(url):
 
 async def start_url(context, url):
     """Follow redirects of the first address, but never to a different hostname."""
+    if not urlsplit(url).path:
+        url = urlsplit(url)._replace(path="/").geturl()  # the browser adds it, so lookups must too
     scheme, host, port = origin(url)
     for _ in range(5):
         word = dangerous(urlsplit(url).path, urlsplit(url).query)

@@ -41,6 +41,7 @@ def server_params(cwd, **env):
 
 async def run():
     demo, url = serve(demo_site.Handler)
+    url = url.rstrip("/")  # as people type it
     findings = {}
     with tempfile.TemporaryDirectory() as tmp:
         async with Client(server_params(tmp)) as client:
@@ -76,6 +77,8 @@ async def run():
     assert "not-a-real-password" not in report + str(findings), "SAFETY FAILURE: a secret was printed"
     assert "## What was not tested" in report and "## Limits" in report
     print("No secret printed")
+    assert any("security header" in f["title"] for f in findings["check_security"]), "security headers not checked"
+    assert "crawl_site: 6 page(s)" in report, "the start page was visited twice"
     return missed
 
 
