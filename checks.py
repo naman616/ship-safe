@@ -31,24 +31,30 @@ async def settle(page):
         pass  # pages that poll never go idle
 
 
+def address(url):
+    """Host only: the path of a redirect is the site's own text and stays out of error messages."""
+    p = urlsplit(url)
+    return f"{p.scheme}://{p.netloc}"
+
+
 async def start_url(context, url):
     """Follow redirects of the first address, but never to a different hostname."""
     scheme, host, port = origin(url)
     for _ in range(5):
         word = dangerous(urlsplit(url).path, urlsplit(url).query)
         if word:
-            raise ToolError(f"Refused: {redact(url)} looks like a '{word}' action.")
+            raise ToolError(f"Refused: the address at {address(url)} looks like a delete, pay, order or logout action.")
         try:
             response = await context.request.get(url, max_redirects=0, timeout=15000)
         except Exception as error:
-            raise ToolError(f"Could not reach {redact(url)}. Is the site running? ({type(error).__name__})")
+            raise ToolError(f"Could not reach {address(url)}. Is the site running? ({type(error).__name__})")
         location = response.headers.get("location")
         if not (300 <= response.status < 400 and location):
             return url
         url = check_url(urljoin(url, location))
         upgrade = (scheme, port) == ("http", 80) and origin(url) == ("https", host, 443)
         if origin(url) != (scheme, host, port) and not upgrade:
-            raise ToolError(f"Refused: the site redirects to another address ({redact(url)}). Test that URL directly.")
+            raise ToolError(f"Refused: the site redirects to another address ({address(url)}). Test that URL directly.")
     raise ToolError("Too many redirects at the start URL.")
 
 

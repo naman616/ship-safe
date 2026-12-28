@@ -19,14 +19,25 @@ def origin(url):
     return p.scheme, p.hostname, p.port or (443 if p.scheme == "https" else 80)
 
 
+def plain_http(url):
+    """True only for URLs that Python and Chromium read the same way."""
+    # Backslashes, '@', whitespace and unusual host characters make the two disagree about the host.
+    if re.search(r"[\\\s\x00-\x1f]", url):
+        return False
+    try:
+        p = urlsplit(url)
+        p.port  # raises on a bad port
+    except ValueError:
+        return False
+    return (p.scheme in ("http", "https") and bool(p.hostname) and p.netloc.isascii()
+            and "@" not in p.netloc and "%" not in p.netloc)
+
+
 def check_url(url):
     """Refuse anything that is not localhost or listed in SHIP_SAFE_ALLOWED."""
-    # Backslashes, '@' and whitespace make Python and Chromium disagree about the host.
-    if re.search(r"[\\\s\x00-\x1f]", url):
-        raise ToolError("Refused: the URL contains spaces, backslashes or control characters.")
+    if not plain_http(url):
+        raise ToolError("Refused: give a plain http(s) URL, without spaces, backslashes, a username or a password.")
     p = urlsplit(url)
-    if p.scheme not in ("http", "https") or not p.hostname or "@" in p.netloc:
-        raise ToolError("Refused: give a plain http(s) URL, without a username or password.")
     allowed = {h.strip().lower() for h in os.environ.get("SHIP_SAFE_ALLOWED", "").split(",") if h.strip()}
     if not is_local(url) and p.hostname not in allowed:
         raise ToolError(f"Refused: {p.hostname} is not localhost. Add it to SHIP_SAFE_ALLOWED if it is yours to test.")
@@ -89,6 +100,9 @@ def finding(severity, title, url, evidence):
     return {"severity": severity, "title": title, "url": redact(url), "evidence": clean(evidence)}
 
 
+CREDENTIAL = re.compile(r"(?i)auth|cookie|token|key|secret|session")
+
+
 class Guard:
     """Sits between the browser and the network. Records responses and blocks unsafe requests."""
 
@@ -106,7 +120,7 @@ class Guard:
             return "goes to another site"
         if method != "GET" and (not self.allow_posts or method == "DELETE"):
             return f"{method} not allowed in this check"
-        if same and (redirected or method != "GET" or resource_type in ("document", "xhr", "fetch")):
+        if redirected or (same and (method != "GET" or resource_type in ("document", "xhr", "fetch"))):
             word = dangerous(urlsplit(url).path, urlsplit(url).query)
             if word:
                 return f"looks like a '{word}' action"
@@ -132,13 +146,23 @@ class Guard:
                     self.server_errors.append((method, url, response.status))
             location = response.headers.get("location")
             if not (300 <= response.status < 400 and location):
-                return await route.fulfill(response=response)
+                headers = response.headers
+                if origin(request.url) != self.origin and "access-control-allow-origin" not in headers:
+                    # Otherwise Playwright adds a permissive one and the page could read another site.
+                    headers = {**headers, "access-control-allow-origin": "null"}
+                return await route.fulfill(response=response, headers=headers)
+            if not plain_http(urljoin(url, location)) or "\\" in location:
+                reason = "redirects to an address that cannot be checked safely"
+                break
             target = urljoin(url, location)
             if response.status == 303 or (response.status in (301, 302) and method == "POST"):
                 method, changes["post_data"] = "GET", b""
             if (origin(target) == self.origin) != same:
                 url, reason = target, "redirects to another site" if same else "redirects into the tested site"
                 break
+            if origin(target) != origin(url):  # never carry credentials to another host
+                changes["headers"] = {k: v for k, v in changes.get("headers", request.headers).items()
+                                      if not CREDENTIAL.search(k)}
             url = target
             reason = self.refusal(url, method, request.resource_type, navigation, True)
             changes.update(url=url, method=method)
