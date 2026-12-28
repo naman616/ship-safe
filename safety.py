@@ -132,7 +132,8 @@ class Guard:
         self.allow_posts = allow_posts
         self.responses = {}  # url -> (status, [headers])
         self.server_errors = []  # (method, url, status)
-        self.firewalled = []  # urls the site refused to show the checker
+        self.firewalled = set()  # urls whose stored response is a refusal
+        self.refusals = []  # every refusal, in order
         self.blocked = []  # (url, reason)
 
     def refusal(self, url, method, resource_type, navigation, redirected):
@@ -163,11 +164,16 @@ class Guard:
                 return await route.abort()
             same = origin(url) == self.origin
             if same:
-                self.responses[url] = (response.status, response.headers_array)
                 if is_blocked(response.status, response.headers):
-                    self.firewalled.append(url)
-                elif response.status >= 500:
-                    self.server_errors.append((method, url, response.status))
+                    self.refusals.append(url)
+                    if url not in self.responses or url in self.firewalled:  # keep a real answer we already have
+                        self.responses[url] = (response.status, response.headers_array)
+                        self.firewalled.add(url)
+                else:
+                    self.responses[url] = (response.status, response.headers_array)
+                    self.firewalled.discard(url)
+                    if response.status >= 500:
+                        self.server_errors.append((method, url, response.status))
             location = response.headers.get("location")
             if not (300 <= response.status < 400 and location):
                 headers = response.headers

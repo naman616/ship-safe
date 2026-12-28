@@ -90,15 +90,16 @@ async def crawl(context, guard, url, max_pages):
         page = await context.new_page()
         errors = []
         page.on("pageerror", lambda e: errors.append(str(e)))
-        blocked_before = len(guard.blocked)
+        blocked_before, refused_before = len(guard.blocked), len(guard.refusals)
         info = {"url": target, "linked_from": linked_from, "errors": errors, "status": None, "load_error": None}
         try:
             await page.goto(target, timeout=20000)
             await settle(page)
-            info["firewalled"] = urldefrag(page.url)[0] in guard.firewalled
+            refused = set(guard.refusals[refused_before:])
+            info["firewalled"] = urldefrag(page.url)[0] in refused
             if not info["firewalled"]:  # a challenge page is not the site: judge nothing on it
                 info.update(await page.evaluate(PAGE_FACTS))
-                info["broken"] = [src for src in info["broken"] if src not in guard.firewalled]
+                info["broken"] = [src for src in info["broken"] if src not in refused]  # listed by coverage()
             info["status"] = guard.responses.get(urldefrag(page.url)[0], (None,))[0]
         except Exception as error:
             info["status"] = guard.responses.get(target, (None,))[0]
@@ -119,11 +120,14 @@ async def crawl(context, guard, url, max_pages):
     return pages, list(skipped.values()), len(queue)
 
 
-def coverage(pages, skipped, unvisited):
+def coverage(pages, skipped, unvisited, guard):
     not_tested = list(skipped)
     refused = [p["url"] for p in pages if p.get("firewalled")]
     if refused:
         not_tested.append(f"{BLOCKED}: {len(refused)} page(s), first: {redact(refused[0])}")
+    others = [u for u in dict.fromkeys(guard.refusals) if u not in refused]
+    if others:
+        not_tested.append(f"{BLOCKED}: {len(others)} other request(s) not judged, first: {redact(others[0])}")
     if unvisited:
         not_tested.append(f"{unvisited} more page(s): the page limit of {len(pages)} was reached")
     return not_tested
@@ -158,7 +162,7 @@ async def crawl_site(url, max_pages=30):
     return {
         "checked": f"{sum(not p.get('firewalled') for p in pages)} page(s)",
         "findings": found,
-        "not_tested": coverage(pages, skipped, unvisited) + ["links to other sites", "anything behind a login"],
+        "not_tested": coverage(pages, skipped, unvisited, guard) + ["links to other sites", "anything behind a login"],
     }
 
 
@@ -282,7 +286,7 @@ async def check_security(url, max_pages=30):
             skipped.append(f"{BLOCKED}: security headers and cookies of the start page not checked")
         elif start:
             found += check_headers(start[1], url, https)
-        not_tested = coverage(pages, skipped, unvisited)
+        not_tested = coverage(pages, skipped, unvisited, guard)
         if is_local(url):
             not_tested.append("HTTPS: cannot be judged on localhost, check the live address")
         elif not https:
@@ -357,9 +361,10 @@ async def test_forms(url, max_pages=30, max_forms=20):
                     errors = []
                     page.on("pageerror", lambda e: errors.append(str(e)))
                     try:
+                        refused = len(guard.refusals)
                         await page.goto(info["url"], timeout=20000)
                         await settle(page)
-                        if urldefrag(page.url)[0] in guard.firewalled:
+                        if urldefrag(page.url)[0] in guard.refusals[refused:]:
                             skipped_forms.append(f"{BLOCKED}: form {index + 1} on {redact(info['url'])} not tested")
                             break
                         form = page.locator("form").nth(index)
@@ -383,21 +388,24 @@ async def test_forms(url, max_pages=30, max_forms=20):
                             vetted, tested = key, tested + 1
                         errors.clear()
                         failures, blocked = len(guard.server_errors), len(guard.blocked)
-                        refused = len(guard.firewalled)
+                        refused = len(guard.refusals)
                         await form.evaluate(SUBMIT, blank)
                         await page.wait_for_timeout(1000)
                         await settle(page)
                         kind = "blank" if blank else "dummy"
-                        if len(guard.firewalled) > refused:
+                        # Only a refusal of the form itself hides its result, not of some background request.
+                        own = {facts["action"].split("?")[0], urldefrag(page.url)[0].split("?")[0]}
+                        unjudged = any(u.split("?")[0] in own for u in guard.refusals[refused:])
+                        if unjudged:
                             skipped_forms.append(f"{BLOCKED}: {kind} submission of {label} was not judged")
-                            continue
+                            errors.clear()
                         for method, target, status in guard.server_errors[failures:]:
                             found.append(finding("Critical", f"Server error on {kind} form submission", facts["action"],
                                                  f"{method} {target} returned HTTP {status} ({label})"))
                         for error in dict.fromkeys(errors):
                             found.append(finding("Fix soon", f"Script error on {kind} form submission", info["url"],
                                                  f"{error} ({label})"))
-                        if "Traceback (most recent call last)" in await page.content():
+                        if not unjudged and "Traceback (most recent call last)" in await page.content():
                             found.append(finding("Fix soon", "Error details shown to visitors", facts["action"],
                                                  f"a stack trace appears after a {kind} submission ({label})"))
                         for target, reason in guard.blocked[blocked:]:
@@ -410,6 +418,6 @@ async def test_forms(url, max_pages=30, max_forms=20):
     return {
         "checked": f"{tested} form(s) on {len(pages)} page(s), each blank and with dummy data",
         "findings": found,
-        "not_tested": coverage(pages, skipped, unvisited) + skipped_forms
+        "not_tested": coverage(pages, skipped, unvisited, guard) + skipped_forms
         + ["whether emails are sent or data is saved correctly", "file uploads and multi-step forms"],
     }

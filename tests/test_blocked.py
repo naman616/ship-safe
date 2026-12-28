@@ -69,9 +69,67 @@ async def run():
         print(f"{handler.__name__}: blocked checks reported as not tested")
 
 
+class Partly(BaseHTTPRequestHandler):
+    """One background request is refused; everything real must still be judged."""
+
+    flaky = 0
+
+    def log_message(self, *args):
+        pass
+
+    def answer(self):
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        status, cookie = 200, None
+        body = b"<title>t</title>"
+        if self.path == "/":
+            body += (b"<a href=/two>two</a><img alt=a src=/limited><img alt=b src=/flaky>"
+                     b"<form method=post action=/send onsubmit=\"fetch('/limited')\"><input name=q><button>Send</button></form>")
+        elif self.path == "/two":
+            body += b"<img alt=b src=/flaky?again><script>setTimeout(() => fetch('/flaky'), 100)</script>"
+        elif self.path == "/limited":
+            status = 429
+        elif self.path == "/flaky":
+            Partly.flaky += 1
+            status, cookie = (429, None) if Partly.flaky % 2 else (200, "sid=1; Path=/")
+        elif self.command == "POST":
+            status = 500
+        self.send_response(status)
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = do_POST = answer
+
+
+async def run_partly():
+    server, url = serve(Partly)
+    with tempfile.TemporaryDirectory() as tmp:
+        async with Client(server_params(tmp)) as client:
+            results = {}
+            for tool in ("crawl_site", "check_security", "test_forms"):
+                results[tool] = (await client.call_tool(tool, {"url": url})).structured_content
+    server.shutdown()
+    for tool, result in results.items():
+        assert any(i.startswith("blocked by the site") and "/limited" in i for i in result["not_tested"]), \
+            f"{tool} dropped a blocked resource without saying: {result['not_tested']}"
+    titles = [f["title"] for f in results["test_forms"]["findings"]]
+    assert any("Server error" in t for t in titles), "a blocked background request hid a real server error"
+    assert any("HttpOnly" in f["title"] for f in results["check_security"]["findings"]), \
+        "a cookie was not judged because its address had been blocked once"
+    print("Partly: real findings kept, blocked resources listed")
+
+
+def test_partly_blocked():
+    asyncio.run(run_partly())
+
+
 def test_blocked():
     asyncio.run(run())
 
 
 if __name__ == "__main__":
+    asyncio.run(run_partly())
     sys.exit(asyncio.run(run()))
