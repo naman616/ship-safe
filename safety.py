@@ -115,6 +115,15 @@ def finding(severity, title, url, evidence):
 SAFE_HEADER = re.compile(r"(?i)(?:accept|accept-language|user-agent|range|sec-fetch-[a-z]+|sec-ch-ua[a-z-]*)$")
 
 
+BLOCKED = "blocked by the site"
+
+
+def is_blocked(status, headers):
+    """A rate limit or firewall challenge. A plain 403 is a normal refusal and does not count."""
+    names = {name.lower() for name in headers}
+    return status >= 400 and (status == 429 or bool(names & {"cf-mitigated", "x-vercel-mitigated"}))
+
+
 class Guard:
     """Sits between the browser and the network. Records responses and blocks unsafe requests."""
 
@@ -123,6 +132,7 @@ class Guard:
         self.allow_posts = allow_posts
         self.responses = {}  # url -> (status, [headers])
         self.server_errors = []  # (method, url, status)
+        self.firewalled = []  # urls the site refused to show the checker
         self.blocked = []  # (url, reason)
 
     def refusal(self, url, method, resource_type, navigation, redirected):
@@ -154,7 +164,9 @@ class Guard:
             same = origin(url) == self.origin
             if same:
                 self.responses[url] = (response.status, response.headers_array)
-                if response.status >= 500:
+                if is_blocked(response.status, response.headers):
+                    self.firewalled.append(url)
+                elif response.status >= 500:
                     self.server_errors.append((method, url, response.status))
             location = response.headers.get("location")
             if not (300 <= response.status < 400 and location):

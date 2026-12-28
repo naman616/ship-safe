@@ -1,5 +1,5 @@
 """Turns the check results into one markdown report."""
-from safety import clean, redact
+from safety import BLOCKED, clean, redact
 
 ORDER = ("Critical", "Fix soon", "Minor")
 CHECKS = {"crawl": "crawl_site", "security": "check_security", "forms": "test_forms"}
@@ -23,6 +23,9 @@ def render(url, results):
         "",
         " | ".join(f"{severity}: {sum(f['severity'] == severity for f in found)}" for severity in ORDER),
     ]
+    if any(item.startswith(BLOCKED) for _, result in results.values() for item in result["not_tested"]):
+        lines += ["", "**Incomplete:** the site's firewall or rate limit blocked some checks. "
+                      "\"Nothing found\" does not cover what was blocked. See What was not tested."]
     for severity in ORDER:
         lines += ["", f"## {severity}", ""]
         group = [f for f in found if f["severity"] == severity]

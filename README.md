@@ -78,6 +78,8 @@ Logins and anything behind them, SQL injection, cross-site scripting, access con
 
 The checks block dangerous requests and requests that leave the site with data, so a page that needs them may show errors it would not normally show. Messages the page sends over WebSockets are dropped.
 
+If the site's firewall or rate limit blocks the checker, the report is marked **Incomplete** and lists what was not checked. ship-safe does not try to get around it.
+
 ## Proof
 
 The repo has a demo shop with 10 planted bugs, including a delete form that must never be submitted.

@@ -8,7 +8,7 @@ from urllib.parse import urldefrag, urljoin, urlsplit
 from mcp.server.mcpserver.exceptions import ToolError
 from playwright.async_api import async_playwright
 
-from safety import SECRETS, Guard, check_url, dangerous, finding, is_local, origin, redact
+from safety import BLOCKED, SECRETS, Guard, check_url, dangerous, finding, is_blocked, is_local, origin, redact
 
 PAGE_FACTS = """() => ({
   title: document.title.trim(),
@@ -95,7 +95,10 @@ async def crawl(context, guard, url, max_pages):
         try:
             await page.goto(target, timeout=20000)
             await settle(page)
-            info.update(await page.evaluate(PAGE_FACTS))
+            info["firewalled"] = urldefrag(page.url)[0] in guard.firewalled
+            if not info["firewalled"]:  # a challenge page is not the site: judge nothing on it
+                info.update(await page.evaluate(PAGE_FACTS))
+                info["broken"] = [src for src in info["broken"] if src not in guard.firewalled]
             info["status"] = guard.responses.get(urldefrag(page.url)[0], (None,))[0]
         except Exception as error:
             info["status"] = guard.responses.get(target, (None,))[0]
@@ -118,6 +121,9 @@ async def crawl(context, guard, url, max_pages):
 
 def coverage(pages, skipped, unvisited):
     not_tested = list(skipped)
+    refused = [p["url"] for p in pages if p.get("firewalled")]
+    if refused:
+        not_tested.append(f"{BLOCKED}: {len(refused)} page(s), first: {redact(refused[0])}")
     if unvisited:
         not_tested.append(f"{unvisited} more page(s): the page limit of {len(pages)} was reached")
     return not_tested
@@ -129,6 +135,8 @@ async def crawl_site(url, max_pages=30):
     found = []
     for p in pages:
         where, status = p["url"], p["status"]
+        if p.get("firewalled"):
+            continue
         if status and status >= 400:
             severity = "Critical" if status >= 500 else "Fix soon"
             found.append(finding(severity, "Broken page", where, f"HTTP {status}, linked from {p['linked_from']}"))
@@ -148,7 +156,7 @@ async def crawl_site(url, max_pages=30):
             found.append(finding("Minor", "Image without alt text", where,
                                  f"{len(p['noAlt'])} image(s), first: {p['noAlt'][0]}"))
     return {
-        "checked": f"{len(pages)} page(s)",
+        "checked": f"{sum(not p.get('firewalled') for p in pages)} page(s)",
         "findings": found,
         "not_tested": coverage(pages, skipped, unvisited) + ["links to other sites", "anything behind a login"],
     }
@@ -159,13 +167,15 @@ ENV_FILES = (".env", ".env.local", ".env.production", ".env.backup")
 
 async def exposed_files(context, url):
     """Read-only GETs for files that must never be public. Contents are never reported."""
-    found = []
+    found, refused = [], set()
     bases = {urljoin(url, "/"), urljoin(url, ".")}
     for base in bases:
         for name in ENV_FILES + (".git/HEAD", ".git/config"):
             target = base + name
             try:
                 response = await context.request.get(target, max_redirects=0, timeout=10000)
+                if is_blocked(response.status, response.headers):
+                    refused.add(name)
                 if response.status != 200 or "text/html" in response.headers.get("content-type", ""):
                     continue
                 body = await response.text()
@@ -179,7 +189,7 @@ async def exposed_files(context, url):
             elif re.match(r"ref: refs/|[0-9a-f]{40}\s*$", body) or body.lstrip().startswith("[core]"):
                 found.append(finding("Critical", "Exposed .git folder", target,
                                      "HTTP 200, git data is downloadable, so your source code and history may be too"))
-    return found
+    return found, sorted(refused)
 
 
 def jwt_is_admin(token):
@@ -244,7 +254,9 @@ async def check_security(url, max_pages=30):
     async with browser_session(url) as (context, guard, url):
         pages, skipped, unvisited = await crawl(context, guard, url, max_pages)
         https = url.startswith("https://")
-        found = await exposed_files(context, url)
+        found, refused_files = await exposed_files(context, url)
+        if refused_files:
+            skipped.append(f"{BLOCKED}: could not check for {', '.join(refused_files)}")
         scripts, third_party = {}, set()
         for p in pages:
             for script in p.get("scripts", []):
@@ -258,12 +270,17 @@ async def check_security(url, max_pages=30):
         for src in scripts:
             try:
                 response = await context.request.get(src, max_redirects=0, timeout=10000)
-                found += secrets_in(await response.text(), src)
+                if is_blocked(response.status, response.headers):
+                    skipped.append(f"{BLOCKED}: script not read: {redact(src)}")
+                else:
+                    found += secrets_in(await response.text(), src)
             except Exception:
                 skipped.append(f"script could not be read: {redact(src)}")
-        found += check_cookies(guard.responses, https)
+        found += check_cookies({u: r for u, r in guard.responses.items() if u not in guard.firewalled}, https)
         start = guard.responses.get(url)
-        if start:
+        if url in guard.firewalled:
+            skipped.append(f"{BLOCKED}: security headers and cookies of the start page not checked")
+        elif start:
             found += check_headers(start[1], url, https)
         not_tested = coverage(pages, skipped, unvisited)
         if is_local(url):
@@ -342,6 +359,9 @@ async def test_forms(url, max_pages=30, max_forms=20):
                     try:
                         await page.goto(info["url"], timeout=20000)
                         await settle(page)
+                        if urldefrag(page.url)[0] in guard.firewalled:
+                            skipped_forms.append(f"{BLOCKED}: form {index + 1} on {redact(info['url'])} not tested")
+                            break
                         form = page.locator("form").nth(index)
                         facts = await form.evaluate(FORM_FACTS, timeout=5000)
                         key = (facts["action"], facts["method"], facts["fields"])
@@ -363,10 +383,14 @@ async def test_forms(url, max_pages=30, max_forms=20):
                             vetted, tested = key, tested + 1
                         errors.clear()
                         failures, blocked = len(guard.server_errors), len(guard.blocked)
+                        refused = len(guard.firewalled)
                         await form.evaluate(SUBMIT, blank)
                         await page.wait_for_timeout(1000)
                         await settle(page)
                         kind = "blank" if blank else "dummy"
+                        if len(guard.firewalled) > refused:
+                            skipped_forms.append(f"{BLOCKED}: {kind} submission of {label} was not judged")
+                            continue
                         for method, target, status in guard.server_errors[failures:]:
                             found.append(finding("Critical", f"Server error on {kind} form submission", facts["action"],
                                                  f"{method} {target} returned HTTP {status} ({label})"))

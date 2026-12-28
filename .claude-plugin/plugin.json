@@ -1,6 +1,6 @@
 {
   "name": "ship-safe",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Test a web app before it goes live: find a bug, show evidence, fix it, retest.",
   "author": { "name": "ship-safe" },
   "license": "MIT",
