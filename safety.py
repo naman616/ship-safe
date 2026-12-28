@@ -1,5 +1,6 @@
 """Every safety rule lives here: which addresses, which actions, what gets printed."""
 import html
+import ipaddress
 import os
 import re
 from urllib.parse import unquote_plus, urljoin, urlsplit
@@ -19,6 +20,16 @@ def origin(url):
     return p.scheme, p.hostname, p.port or (443 if p.scheme == "https" else 80)
 
 
+def plain_host(host):
+    """Only the usual spelling: 127.1, 0x7f.0.0.1 and localhost. mean something else to Chromium."""
+    try:
+        return bool(ipaddress.ip_address(host)) and "%" not in host
+    except ValueError:
+        pass
+    last = host.rsplit(".", 1)[-1]
+    return bool(re.fullmatch(r"[a-z0-9_.-]+", host)) and bool(last) and not re.fullmatch(r"\d+|0x[0-9a-f]*", last)
+
+
 def plain_http(url):
     """True only for URLs that Python and Chromium read the same way."""
     # Backslashes, '@', whitespace and unusual host characters make the two disagree about the host.
@@ -30,7 +41,7 @@ def plain_http(url):
     except ValueError:
         return False
     return (p.scheme in ("http", "https") and bool(p.hostname) and p.netloc.isascii()
-            and "@" not in p.netloc and "%" not in p.netloc)
+            and "@" not in p.netloc and "%" not in p.netloc and plain_host(p.hostname))
 
 
 def check_url(url):
@@ -100,7 +111,8 @@ def finding(severity, title, url, evidence):
     return {"severity": severity, "title": title, "url": redact(url), "evidence": clean(evidence)}
 
 
-CREDENTIAL = re.compile(r"(?i)auth|cookie|token|key|secret|session")
+# The only headers that follow a redirect to another host. Anything else may be a credential.
+SAFE_HEADER = re.compile(r"(?i)(?:accept|accept-language|user-agent|range|sec-fetch-[a-z]+|sec-ch-ua[a-z-]*)$")
 
 
 class Guard:
@@ -149,7 +161,7 @@ class Guard:
                 headers = response.headers
                 if origin(request.url) != self.origin and "access-control-allow-origin" not in headers:
                     # Otherwise Playwright adds a permissive one and the page could read another site.
-                    headers = {**headers, "access-control-allow-origin": "null"}
+                    headers = {**headers, "access-control-allow-origin": "https://blocked.invalid"}
                 return await route.fulfill(response=response, headers=headers)
             if not plain_http(urljoin(url, location)) or "\\" in location:
                 reason = "redirects to an address that cannot be checked safely"
@@ -161,8 +173,7 @@ class Guard:
                 url, reason = target, "redirects to another site" if same else "redirects into the tested site"
                 break
             if origin(target) != origin(url):  # never carry credentials to another host
-                changes["headers"] = {k: v for k, v in changes.get("headers", request.headers).items()
-                                      if not CREDENTIAL.search(k)}
+                changes["headers"] = {k: v for k, v in request.headers.items() if SAFE_HEADER.match(k)}
             url = target
             reason = self.refusal(url, method, request.resource_type, navigation, True)
             changes.update(url=url, method=method)

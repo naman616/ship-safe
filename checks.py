@@ -51,10 +51,15 @@ async def start_url(context, url):
         location = response.headers.get("location")
         if not (300 <= response.status < 400 and location):
             return url
-        url = check_url(urljoin(url, location))
+        try:
+            url = check_url(urljoin(url, location))
+        except (ToolError, ValueError):  # the site chose that address, so none of it is repeated
+            raise ToolError("Refused: the site redirects to an address that is not allowed. "
+                            "Open the site in your browser to see where it goes.")
         upgrade = (scheme, port) == ("http", 80) and origin(url) == ("https", host, 443)
         if origin(url) != (scheme, host, port) and not upgrade:
-            raise ToolError(f"Refused: the site redirects to another address ({address(url)}). Test that URL directly.")
+            raise ToolError("Refused: the site redirects to another address. Open it in your browser "
+                            "to see where it goes, then test that URL directly.")
     raise ToolError("Too many redirects at the start URL.")
 
 
