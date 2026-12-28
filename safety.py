@@ -2,7 +2,7 @@
 import html
 import os
 import re
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import unquote_plus, urljoin, urlsplit
 
 from mcp.server.mcpserver.exceptions import ToolError
 
@@ -44,7 +44,13 @@ DANGER = re.compile(
 
 def dangerous(*texts):
     """Return the word that makes this link/form/request risky, or None."""
-    text = re.sub(r"([a-z])([A-Z])", r"\1 \2", " ".join(t for t in texts if t))
+    text = " ".join(t for t in texts if t)
+    for _ in range(5):  # /%64elete and double encoding mean "delete" to the server
+        decoded = unquote_plus(text)
+        if decoded == text:
+            break
+        text = decoded
+    text = re.sub(r"([a-z])([A-Z])", r"\1 \2", text)
     match = DANGER.search(re.sub(r"[^a-z0-9]+", " ", text.lower()))
     return match.group(0) if match else None
 
@@ -93,44 +99,65 @@ class Guard:
         self.server_errors = []  # (method, url, status)
         self.blocked = []  # (url, reason)
 
-    async def handle(self, route):
-        request = route.request
-        url, method = request.url, request.method
-        navigation = request.is_navigation_request()
+    def refusal(self, url, method, resource_type, navigation, redirected):
+        """Why this request (or redirect hop) must not be sent, or None."""
         same = origin(url) == self.origin
-        reason = None
         if not same and (navigation or method != "GET"):
-            reason = "goes to another site"
-        elif method != "GET" and (not self.allow_posts or method == "DELETE"):
-            reason = f"{method} not allowed in this check"
-        elif same and (method != "GET" or request.resource_type in ("document", "xhr", "fetch")):
+            return "goes to another site"
+        if method != "GET" and (not self.allow_posts or method == "DELETE"):
+            return f"{method} not allowed in this check"
+        if same and (redirected or method != "GET" or resource_type in ("document", "xhr", "fetch")):
             word = dangerous(urlsplit(url).path, urlsplit(url).query)
             if word:
-                reason = f"looks like a '{word}' action"
-        if reason:
-            self.blocked.append((url, reason))
-            return await route.abort()
-        if not same:
-            return await route.continue_()
-        try:
-            # Redirects are followed one hop at a time so every hop passes this guard.
-            response = await route.fetch(max_redirects=0, timeout=15000)
-        except Exception:
-            return await route.abort()
-        self.responses[url] = (response.status, response.headers_array)
-        if response.status >= 500:
-            self.server_errors.append((method, url, response.status))
-        location = response.headers.get("location")
-        if 300 <= response.status < 400 and location:
-            target = urljoin(url, location)
-            if origin(target) != self.origin:
-                self.blocked.append((target, "redirects to another site"))
+                return f"looks like a '{word}' action"
+        return None
+
+    async def handle(self, route):
+        request = route.request
+        url, method, navigation = request.url, request.method, request.is_navigation_request()
+        reason = self.refusal(url, method, request.resource_type, navigation, False)
+        changes = {}
+        # The browser does not ask again when it follows a redirect, so every hop is followed here.
+        for _ in range(8):
+            if reason:
+                break
+            try:
+                response = await route.fetch(max_redirects=0, timeout=15000, **changes)
+            except Exception:
                 return await route.abort()
-            if not navigation:
+            same = origin(url) == self.origin
+            if same:
+                self.responses[url] = (response.status, response.headers_array)
+                if response.status >= 500:
+                    self.server_errors.append((method, url, response.status))
+            location = response.headers.get("location")
+            if not (300 <= response.status < 400 and location):
                 return await route.fulfill(response=response)
-            safe = html.escape(target.replace("'", "%27"))
-            return await route.fulfill(
-                status=200, content_type="text/html",
-                body=f"<meta http-equiv=\"refresh\" content=\"0;url='{safe}'\">",
-            )
-        await route.fulfill(response=response)
+            target = urljoin(url, location)
+            if response.status == 303 or (response.status in (301, 302) and method == "POST"):
+                method, changes["post_data"] = "GET", b""
+            if (origin(target) == self.origin) != same:
+                url, reason = target, "redirects to another site" if same else "redirects into the tested site"
+                break
+            url = target
+            reason = self.refusal(url, method, request.resource_type, navigation, True)
+            changes.update(url=url, method=method)
+            if navigation and not reason:
+                # A fresh navigation, so the address bar is right and this guard sees it again.
+                safe = html.escape(url.replace("'", "%27"))
+                return await route.fulfill(
+                    status=200, content_type="text/html",
+                    body=f"<meta http-equiv=\"refresh\" content=\"0;url='{safe}'\">",
+                )
+        self.blocked.append((url, reason or "too many redirects"))
+        await route.abort()
+
+    def handle_socket(self, socket):
+        """WebSocket messages can change data, so the browser's messages are never passed on."""
+        url = socket.url.replace("ws", "http", 1)
+        if origin(url) != self.origin or dangerous(urlsplit(url).path, urlsplit(url).query):
+            self.blocked.append((url, "WebSocket not allowed"))
+            return socket.close()
+        socket.connect_to_server()
+        socket.on_message(lambda message: None)
+        return None

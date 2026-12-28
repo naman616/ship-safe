@@ -76,7 +76,7 @@ $env:SHIP_SAFE_ALLOWED = "staging.example.com"
 
 Logins and anything behind them, SQL injection, cross-site scripting, access control, backend code, dependencies, speed, mobile layout. It is a quick check, not a security audit, and a clean report does not mean the site is safe.
 
-The checks block dangerous requests and requests that leave the site with data, so a page that needs them may show errors it would not normally show. WebSockets are not filtered.
+The checks block dangerous requests and requests that leave the site with data, so a page that needs them may show errors it would not normally show. Messages the page sends over WebSockets are dropped.
 
 ## Proof
 

@@ -9,7 +9,7 @@ from pydantic import BaseModel
 
 import checks
 import report
-from safety import check_url, is_local, origin
+from safety import check_url, clean, is_local, origin
 
 mcp = MCPServer(
     "ship-safe",
@@ -22,6 +22,8 @@ results: dict = {}  # origin -> {check: (time, result)}
 
 
 def keep(url, check, result):
+    # not_tested quotes addresses and browser errors from the site, so it is cleaned like evidence.
+    result["not_tested"] = [clean(item) for item in result["not_tested"]]
     results.setdefault(origin(url), {})[check] = (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), result)
     return {"notice": NOTICE, **result}
 

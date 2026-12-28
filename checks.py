@@ -33,8 +33,11 @@ async def settle(page):
 
 async def start_url(context, url):
     """Follow redirects of the first address, but never to a different hostname."""
-    host = urlsplit(url).hostname
+    scheme, host, port = origin(url)
     for _ in range(5):
+        word = dangerous(urlsplit(url).path, urlsplit(url).query)
+        if word:
+            raise ToolError(f"Refused: {redact(url)} looks like a '{word}' action.")
         try:
             response = await context.request.get(url, max_redirects=0, timeout=15000)
         except Exception as error:
@@ -43,8 +46,9 @@ async def start_url(context, url):
         if not (300 <= response.status < 400 and location):
             return url
         url = check_url(urljoin(url, location))
-        if urlsplit(url).hostname != host:
-            raise ToolError(f"Refused: the site redirects to another host ({urlsplit(url).hostname}). Test that URL directly.")
+        upgrade = (scheme, port) == ("http", 80) and origin(url) == ("https", host, 443)
+        if origin(url) != (scheme, host, port) and not upgrade:
+            raise ToolError(f"Refused: the site redirects to another address ({redact(url)}). Test that URL directly.")
     raise ToolError("Too many redirects at the start URL.")
 
 
@@ -59,6 +63,7 @@ async def browser_session(url, allow_posts=False):
             url = await start_url(context, url)
             guard = Guard(url, allow_posts)
             await context.route("**/*", guard.handle)
+            await context.route_web_socket("**/*", guard.handle_socket)
             yield context, guard, url
         finally:
             await browser.close()
@@ -316,6 +321,7 @@ async def test_forms(url, max_pages=30, max_forms=20):
         pages, skipped, unvisited = await crawl(context, guard, url, max_pages)
         for info in pages:
             for index in range(info.get("forms", 0)):
+                vetted = None
                 for blank in (True, False):
                     page = await context.new_page()
                     errors = []
@@ -327,20 +333,21 @@ async def test_forms(url, max_pages=30, max_forms=20):
                         facts = await form.evaluate(FORM_FACTS, timeout=5000)
                         key = (facts["action"], facts["method"], facts["fields"])
                         label = f"form {index + 1} on {redact(info['url'])}"
+                        if blank and key in seen:
+                            break
+                        # Both submissions are checked on the page as loaded right now: it may have changed.
+                        word = dangerous(urlsplit(info["url"]).path, urlsplit(facts["action"]).path,
+                                         urlsplit(facts["action"]).query, *map(str, facts["words"]))
+                        reason = (f"looks like a '{word}' action" if word
+                                  else "sends to another site" if origin(facts["action"]) != guard.origin
+                                  else "the form changed between loads" if not blank and key != vetted
+                                  else "page limit of forms reached" if blank and tested >= max_forms else None)
+                        if reason:
+                            skipped_forms.append(f"{label} not submitted: {reason}")
+                            break
                         if blank:
-                            if key in seen:
-                                break
                             seen.add(key)
-                            # Checked on the page as loaded right now, immediately before submitting.
-                            word = dangerous(urlsplit(info["url"]).path, urlsplit(facts["action"]).path,
-                                             urlsplit(facts["action"]).query, *map(str, facts["words"]))
-                            reason = (f"looks like a '{word}' action" if word
-                                      else "sends to another site" if origin(facts["action"]) != guard.origin
-                                      else "page limit of forms reached" if tested >= max_forms else None)
-                            if reason:
-                                skipped_forms.append(f"{label} not submitted: {reason}")
-                                break
-                            tested += 1
+                            vetted, tested = key, tested + 1
                         errors.clear()
                         failures, blocked = len(guard.server_errors), len(guard.blocked)
                         await form.evaluate(SUBMIT, blank)
