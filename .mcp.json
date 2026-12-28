@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "ship-safe": {
+      "command": "python",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/server.py"],
+      "env": { "SHIP_SAFE_ALLOWED": "${SHIP_SAFE_ALLOWED:-}" }
+    }
+  }
+}
